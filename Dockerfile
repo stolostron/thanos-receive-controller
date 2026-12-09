@@ -1,5 +1,5 @@
-#FROM golang:1.18-alpine3.15 as builder
-FROM registry.ci.openshift.org/stolostron/builder:go1.18-linux AS builder
+#FROM golang:1.26-alpine3.15 as builder
+FROM registry.ci.openshift.org/stolostron/builder:go1.26-linux AS builder
 
 WORKDIR /workspace
 

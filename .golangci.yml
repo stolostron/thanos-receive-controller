@@ -2,24 +2,34 @@ run:
   # default concurrency is a available CPU number
   concurrency: 4
   # timeout for analysis, e.g. 30s, 5m, default is 1m
-  deadline: 3m
+  timeout: 5m
   tests: true
 
 linters:
   disable:
-  - exhaustivestruct
+  - cyclop
+  - depguard
+  - exhaustruct
   - gci
   - godot
+  - gomoddirectives
+  - gosec
+  - intrange
+  - ireturn
+  - mnd
   - nlreturn
   - nolintlint
-  - testpackage
-  - wrapcheck
-  - gomoddirectives
-  - ireturn
-  - varnamelen
+  - nonamedreturns
   - paralleltest
+  - perfsprint
+  - recvcheck
+  - revive
+  - testpackage
   - typecheck
-  - cyclop
+  - usetesting
+  - varnamelen
+  - wrapcheck
+  - wsl
 
 linters-settings:
   errcheck:

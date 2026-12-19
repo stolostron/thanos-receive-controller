@@ -15,7 +15,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-const reconciliationDelay = 500 * time.Millisecond
+const (
+	pollInterval = 100 * time.Millisecond
+	pollTimeout  = 5 * time.Second
+)
 
 func intPointer(i int32) *int32 {
 	return &i
@@ -305,21 +308,13 @@ func TestController(t *testing.T) {
 
 			_ = createInitialResources(ctx, t, klient, opts, hashrings, statefulsets)
 
-			// Reconciliation is async, so we need to wait a bit.
-			<-time.After(reconciliationDelay)
-			cm, err := klient.CoreV1().ConfigMaps(opts.namespace).Get(ctx, opts.configMapGeneratedName, metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("got unexpected error getting ConfigMap: %v", err)
-			}
-
 			buf, err := json.Marshal(expected)
 			if err != nil {
 				t.Fatalf("got unexpected error marshaling expected hashrings: %v", err)
 			}
 
-			if cm.Data[opts.fileName] != string(buf) {
-				t.Errorf("the expected config does not match the actual config\ncase:\t%q\ngiven:\t%+v\nexpected:\t%+v\n", name, cm.Data[opts.fileName], string(buf))
-			}
+			// Poll until the ConfigMap data matches the expected value.
+			waitForConfigMapData(t, ctx, klient, opts.namespace, opts.configMapGeneratedName, opts.fileName, string(buf), name)
 		})
 	}
 }
@@ -420,12 +415,12 @@ func TestControllerConfigmapUpdate(t *testing.T) {
 			cleanUp := setupController(ctx, t, klient, opts)
 			defer cleanUp()
 
-			// Reconciliation is async, so we need to wait a bit.
-			<-time.After(reconciliationDelay)
-			gcm, err = klient.CoreV1().ConfigMaps(opts.namespace).Get(ctx, opts.configMapGeneratedName, metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("got unexpected error getting ConfigMap: %v", err)
+			// Poll until the ConfigMap data matches the expected reconciled state.
+			expectedBuf, expectedErr := json.Marshal(originalHashrings)
+			if expectedErr != nil {
+				t.Fatalf("got unexpected error marshaling expected hashrings: %v", expectedErr)
 			}
+			gcm = waitForConfigMapData(t, ctx, klient, opts.namespace, opts.configMapGeneratedName, opts.fileName, string(expectedBuf), name)
 
 			if shouldBeUpdated {
 				// Generated configmap should be overfidden by default properties.
@@ -784,21 +779,13 @@ func TestControllerWithAzAware(t *testing.T) {
 
 			_ = createInitialResources(ctx, t, klient, opts, hashrings, statefulsets)
 
-			// Reconciliation is async, so we need to wait a bit.
-			<-time.After(reconciliationDelay)
-			cm, err := klient.CoreV1().ConfigMaps(opts.namespace).Get(ctx, opts.configMapGeneratedName, metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("got unexpected error getting ConfigMap: %v", err)
-			}
-
 			buf, err := json.Marshal(expected)
 			if err != nil {
 				t.Fatalf("got unexpected error marshaling expected hashrings: %v", err)
 			}
 
-			if cm.Data[opts.fileName] != string(buf) {
-				t.Errorf("the expected config does not match the actual config\ncase:\t%q\ngiven:\t%+v\nexpected:\t%+v\n", name, cm.Data[opts.fileName], string(buf))
-			}
+			// Poll until the ConfigMap data matches the expected value.
+			waitForConfigMapData(t, ctx, klient, opts.namespace, opts.configMapGeneratedName, opts.fileName, string(buf), name)
 		})
 	}
 }
@@ -909,12 +896,12 @@ func TestControllerConfigmapUpdateWithAzAware(t *testing.T) {
 			cleanUp := setupController(ctx, t, klient, opts)
 			defer cleanUp()
 
-			// Reconciliation is async, so we need to wait a bit.
-			<-time.After(reconciliationDelay)
-			gcm, err = klient.CoreV1().ConfigMaps(opts.namespace).Get(ctx, opts.configMapGeneratedName, metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("got unexpected error getting ConfigMap: %v", err)
+			// Poll until the ConfigMap data matches the expected reconciled state.
+			expectedBuf, expectedErr := json.Marshal(originalHashrings)
+			if expectedErr != nil {
+				t.Fatalf("got unexpected error marshaling expected hashrings: %v", expectedErr)
 			}
+			gcm = waitForConfigMapData(t, ctx, klient, opts.namespace, opts.configMapGeneratedName, opts.fileName, string(expectedBuf), name)
 
 			if shouldBeUpdated {
 				// Generated configmap should be overfidden by default properties.
@@ -931,21 +918,59 @@ func TestControllerConfigmapUpdateWithAzAware(t *testing.T) {
 	}
 }
 
+// waitForConfigMapData polls until the ConfigMap's data for the given file matches the expected value,
+// or fails the test after the timeout.
+func waitForConfigMapData(t *testing.T, ctx context.Context, klient kubernetes.Interface,
+	namespace, cmName, fileName, expected, testCase string) *corev1.ConfigMap {
+	t.Helper()
+	deadline := time.After(pollTimeout)
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	var lastCM *corev1.ConfigMap
+	for {
+		select {
+		case <-deadline:
+			var lastData string
+			if lastCM != nil {
+				lastData = lastCM.Data[fileName]
+			}
+			t.Fatalf("timed out waiting for ConfigMap data to match\ncase:\t%q\ngot:\t%s\nwant:\t%s",
+				testCase, lastData, expected)
+			return nil // unreachable, satisfies the compiler
+		case <-ticker.C:
+			cm, err := klient.CoreV1().ConfigMaps(namespace).Get(ctx, cmName, metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			lastCM = cm
+			if cm.Data[fileName] == expected {
+				return cm
+			}
+		}
+	}
+}
+
 func setupController(ctx context.Context, t *testing.T, klient kubernetes.Interface, opts *options) func() {
 	t.Helper()
 
 	c := newController(klient, nil, opts)
 	stop := make(chan struct{})
+	done := make(chan struct{})
+	var runErr error
 
 	//nolint:staticcheck
 	go func() {
-		if err := c.run(ctx, stop); err != nil {
-			t.Errorf("got unexpected error: %v", err)
-		}
+		defer close(done)
+		runErr = c.run(ctx, stop)
 	}()
 
 	return func() {
 		close(stop)
+		<-done
+		if runErr != nil {
+			t.Errorf("got unexpected error: %v", runErr)
+		}
 	}
 }
 
